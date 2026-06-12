@@ -1,3 +1,4 @@
+using System.Text;
 using UniGetUI.Core.Classes;
 using UniGetUI.Core.Data;
 using UniGetUI.Core.Logging;
@@ -12,6 +13,12 @@ using UniGetUI.PackageEngine.PackageClasses;
 using UniGetUI.PackageEngine.PackageLoader;
 using UniGetUI.PackageEngine.Serializable;
 using UniGetUI.PackageOperations;
+using BrokerClient = Devolutions.Now.Policy.Client.BrokerClient;
+using BrokerClientErrorKind = Devolutions.Now.Policy.Client.BrokerClientErrorKind;
+using BrokerClientException = Devolutions.Now.Policy.Client.BrokerClientException;
+using BrokerClientOptions = Devolutions.Now.Policy.Client.BrokerClientOptions;
+using BrokerElevation = Devolutions.Now.Policy.Api.Elevation;
+using BrokerOperationStatus = Devolutions.Now.Policy.Api.OperationStatus;
 #if WINDOWS
 using UniGetUI.PackageEngine.Managers.WingetManager;
 #endif
@@ -197,10 +204,10 @@ namespace UniGetUI.PackageEngine.Operations
         {
             Line("Routing operation through Devolutions Agent broker...", LineType.Information);
 
-            using var client = new BrokerClient();
+            using var client = CreateBrokerClient(RequiresAdminRights());
 
             // Check broker availability.
-            if (!await client.IsAvailableAsync())
+            if (!await client.IsAvailable())
             {
                 Line("Agent broker is not available, falling back to local execution.", LineType.Information);
                 Logger.Warn("[AgentBroker] Broker not available, falling back to process execution");
@@ -212,41 +219,124 @@ namespace UniGetUI.PackageEngine.Operations
 
             Line($"Sending request to broker: {request.RequestId}", LineType.VerboseDetails);
             Line($"  Package: {request.Package.Id} ({request.Operation})", LineType.VerboseDetails);
-            Line($"  Manager: {request.Manager.Name}", LineType.VerboseDetails);
-            Line($"  User: {request.Broker.EffectiveUser}", LineType.VerboseDetails);
+            Line($"  Manager: {request.Manager}", LineType.VerboseDetails);
+            Line($"  User: {GetEffectiveUser()}", LineType.VerboseDetails);
 
-            // Send to broker and poll until completion.
-            var status = await client.ExecuteAndWaitAsync(request);
-
-            if (status is null)
+            try
             {
-                Line("No response from broker — the operation could not be submitted.", LineType.Error);
-                Logger.Error("[AgentBroker] ExecuteAndWaitAsync returned null");
-                Metadata.FailureTitle = CoreTools.Translate("Broker communication error");
-                Metadata.FailureMessage = CoreTools.Translate("The agent broker did not respond. Ensure Devolutions Agent is running.");
+                // Send to broker and poll until completion.
+                var status = await client.ExecuteAndWait(request);
+
+                // Log status details.
+                Line($"Broker status: {status.Status}, exitCode={status.ExitCode}", LineType.Information);
+                if (!string.IsNullOrWhiteSpace(status.Message))
+                {
+                    Line($"  Message: {status.Message}", LineType.Information);
+                }
+                var output = DisplayBrokerOutput(status.Stdout);
+
+                if (status.Status == BrokerOperationStatus.Completed)
+                {
+                    var veredict = await GetProcessVeredict(status.ExitCode ?? -1, output);
+                    if (veredict is OperationVeredict.Success)
+                    {
+                        Line("Operation completed successfully via agent broker.", LineType.Information);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(status.Message))
+                    {
+                        Metadata.FailureMessage = status.Message;
+                    }
+
+                    return veredict;
+                }
+
+                // Operation failed — surface a user-visible error.
+                string reason = status.Message ?? $"Exit code: {status.ExitCode}";
+                Line($"Operation failed via broker: {reason}", LineType.Error);
+                Metadata.FailureTitle = CoreTools.Translate("Operation denied or failed via broker");
+                Metadata.FailureMessage = reason;
                 return OperationVeredict.Failure;
             }
-
-            // Log status details.
-            Line($"Broker status: {status.Status}, exitCode={status.ExitCode}", LineType.Information);
-            if (!string.IsNullOrWhiteSpace(status.Note))
+            catch (BrokerClientException ex)
             {
-                Line($"  Note: {status.Note}", LineType.Information);
+                Line($"Broker operation failed: {ex.Message}", LineType.Error);
+                Logger.Error($"[AgentBroker] Broker operation failed: {ex}");
+                Metadata.FailureTitle = CoreTools.Translate(GetBrokerFailureTitle(ex.Kind));
+                Metadata.FailureMessage = ex.Message;
+                return OperationVeredict.Failure;
             }
-
-            if (status.Status == "completed" && status.ExitCode == 0)
-            {
-                Line("Operation completed successfully via agent broker.", LineType.Information);
-                return OperationVeredict.Success;
-            }
-
-            // Operation failed — surface a user-visible error.
-            string reason = status.Note ?? $"Exit code: {status.ExitCode}";
-            Line($"Operation failed via broker: {reason}", LineType.Error);
-            Metadata.FailureTitle = CoreTools.Translate("Operation denied or failed via broker");
-            Metadata.FailureMessage = reason;
-            return OperationVeredict.Failure;
         }
+
+        private List<string> DisplayBrokerOutput(string? encodedStdout)
+        {
+            List<string> output = [];
+            if (string.IsNullOrWhiteSpace(encodedStdout))
+            {
+                return output;
+            }
+
+            string decoded;
+            try
+            {
+                decoded = Encoding.UTF8.GetString(Convert.FromBase64String(encodedStdout));
+            }
+            catch (FormatException ex)
+            {
+                Logger.Error($"[AgentBroker] Broker returned invalid base64 stdout: {ex}");
+                Line("Broker returned captured output in an invalid format.", LineType.Error);
+                return output;
+            }
+
+            foreach (var line in decoded.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
+            {
+                if (line.Length == 0)
+                {
+                    continue;
+                }
+
+                output.Add(line);
+                Line(line, LineType.Information);
+            }
+
+            return output;
+        }
+
+        private static BrokerClient CreateBrokerClient(bool requestedElevation) =>
+            new(
+                new BrokerClientOptions
+                {
+                    RequestedElevation = requestedElevation
+                        ? BrokerElevation.Elevated
+                        : BrokerElevation.Standard,
+                    EffectiveUser = GetEffectiveUser(),
+                    ClientExecutablePath = Environment.ProcessPath,
+                    ClientVersion =
+                        System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString()
+                        ?? "0.0.0",
+                }
+            )
+            {
+                Trace = message => Logger.Info($"[AgentBroker] {message}"),
+            };
+
+        private static string GetEffectiveUser()
+        {
+            if (string.IsNullOrWhiteSpace(Environment.UserDomainName))
+            {
+                return Environment.UserName;
+            }
+
+            return $"{Environment.UserDomainName}\\{Environment.UserName}";
+        }
+
+        private static string GetBrokerFailureTitle(BrokerClientErrorKind kind) =>
+            kind switch
+            {
+                BrokerClientErrorKind.PolicyDenied => "Operation denied by policy",
+                BrokerClientErrorKind.UnsupportedCapability => "Operation unsupported by broker",
+                BrokerClientErrorKind.BrokerUnavailable or BrokerClientErrorKind.Timeout => "Broker communication error",
+                _ => "Operation failed via broker",
+            };
 
         protected sealed override Task<OperationVeredict> GetProcessVeredict(
             int ReturnCode,
